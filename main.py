@@ -14,8 +14,24 @@ from transcription_service import AudioTranscriptionService
 from voice_handlers import VoiceHandlers
 
 
-def _load_fastmcp_class() -> Tuple[Type, str]:
-    """Resolve a FastMCP class from available providers."""
+class _NoopMCP:
+    """Fallback MCP-like object when FastMCP is unavailable."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def tool(self, *args, **kwargs):
+        def decorator(func):
+            return func
+
+        return decorator
+
+    def run(self, *args, **kwargs):
+        raise RuntimeError("FastMCP is not installed.")
+
+
+def _load_fastmcp_class() -> Tuple[Optional[Type], str]:
+    """Resolve FastMCP provider if available."""
     try:
         from fastmcp import FastMCP
 
@@ -27,10 +43,19 @@ def _load_fastmcp_class() -> Tuple[Type, str]:
         from mcp.server.fastmcp import FastMCP
 
         return FastMCP, "mcp.server.fastmcp"
-    except Exception as exc:
-        raise RuntimeError(
-            "FastMCP is not installed. Install `fastmcp` (preferred) or `mcp`."
-        ) from exc
+    except Exception:
+        return None, "unavailable"
+
+
+_FASTMCP_CLASS, MCP_PROVIDER = _load_fastmcp_class()
+if _FASTMCP_CLASS is not None:
+    mcp = _FASTMCP_CLASS("tts-telegram-bot")
+else:
+    mcp = _NoopMCP("tts-telegram-bot")
+
+# Standard names used by host scanners.
+server = mcp
+app = mcp
 
 
 class VoiceTranscriptionBot:
@@ -122,6 +147,10 @@ class BotRuntime:
             with self._lock:
                 self._application = None
 
+    def record_error(self, error_text: str) -> None:
+        with self._lock:
+            self._last_error = error_text
+
     def start(self) -> bool:
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -136,12 +165,12 @@ class BotRuntime:
 
     def restart(self) -> Dict[str, Any]:
         with self._lock:
-            app = self._application
+            app_obj = self._application
             thread = self._thread
 
-        if app is not None:
+        if app_obj is not None:
             try:
-                app.stop_running()
+                app_obj.stop_running()
             except Exception:
                 pass
 
@@ -168,62 +197,93 @@ class BotRuntime:
             }
 
 
+_RUNTIME = BotRuntime()
+_RUNTIME_INIT_LOCK = threading.Lock()
+_RUNTIME_INITIALIZED = False
+
+
+def _ensure_runtime_started() -> None:
+    global _RUNTIME_INITIALIZED
+    with _RUNTIME_INIT_LOCK:
+        if _RUNTIME_INITIALIZED and _RUNTIME.status().get("running"):
+            return
+        try:
+            Config.validate()
+            _RUNTIME.start()
+            _RUNTIME_INITIALIZED = True
+        except Exception as exc:
+            _RUNTIME.record_error(f"configuration/startup error: {exc}")
+
+
+@mcp.tool
+def health() -> Dict[str, Any]:
+    """Return bot runtime health."""
+    _ensure_runtime_started()
+    return {
+        "ok": True,
+        "mode": "mcp",
+        "mcp_provider": MCP_PROVIDER,
+        **_RUNTIME.status(),
+    }
+
+
+@mcp.tool
+def bot_status() -> Dict[str, Any]:
+    """Return bot status fields."""
+    _ensure_runtime_started()
+    return _RUNTIME.status()
+
+
+@mcp.tool
+def start_bot() -> Dict[str, Any]:
+    """Start bot polling loop if it is not running."""
+    _ensure_runtime_started()
+    return _RUNTIME.status()
+
+
+@mcp.tool
+def restart_bot() -> Dict[str, Any]:
+    """Restart bot polling loop and return new status."""
+    _ensure_runtime_started()
+    return _RUNTIME.restart()
+
+
 def run_mcp_mode() -> None:
-    """Run Telegram bot as a background worker + foreground MCP server."""
-    FastMCP, provider_name = _load_fastmcp_class()
-    runtime = BotRuntime()
-    runtime.start()
+    """Run foreground MCP server and keep bot worker in background."""
+    if _FASTMCP_CLASS is None:
+        raise RuntimeError(
+            "FastMCP is not installed. Install fastmcp>=2.0.0 in your runtime image."
+        )
 
-    mcp = FastMCP("tts-telegram-bot")
-
-    @mcp.tool
-    def health() -> Dict[str, Any]:
-        """Return bot runtime health."""
-        return {
-            "ok": True,
-            "mode": "mcp",
-            "mcp_provider": provider_name,
-            **runtime.status(),
-        }
-
-    @mcp.tool
-    def bot_status() -> Dict[str, Any]:
-        """Return bot status fields."""
-        return runtime.status()
-
-    @mcp.tool
-    def restart_bot() -> Dict[str, Any]:
-        """Restart bot polling loop and return new status."""
-        return runtime.restart()
-
+    _ensure_runtime_started()
     transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
     print("MCP mode starting")
-    print(f"MCP provider: {provider_name}")
+    print(f"MCP provider: {MCP_PROVIDER}")
     print(f"MCP transport: {transport}")
     print("Bot worker launched in background thread")
 
-    if hasattr(mcp, "run"):
-        try:
-            mcp.run(transport=transport)
-            return
-        except TypeError:
-            # Some FastMCP builds expose run() without transport argument.
-            mcp.run()
-            return
+    try:
+        mcp.run(transport=transport)
+    except TypeError:
+        # Compatibility fallback for FastMCP variants.
+        mcp.run()
 
-    raise RuntimeError("FastMCP object has no run() method in this environment.")
+
+# MCP hosts often import `main.py:mcp` directly and never call `main()`.
+# Auto-start bot worker in that mode so Telegram polling is live immediately.
+if os.getenv("RUN_MODE", "mcp").strip().lower() == "mcp":
+    _ensure_runtime_started()
 
 
 def main() -> None:
     """Entrypoint. Modes: RUN_MODE=bot or RUN_MODE=mcp (default)."""
-    try:
-        Config.validate()
-    except ValueError as exc:
-        print(f"Configuration error: {exc}")
-        return
-
     run_mode = os.getenv("RUN_MODE", "mcp").strip().lower()
     if run_mode == "bot":
+        try:
+            Config.validate()
+        except ValueError as exc:
+            print(f"Configuration error: {exc}")
+            return
         run_bot_only()
         return
     if run_mode == "mcp":
